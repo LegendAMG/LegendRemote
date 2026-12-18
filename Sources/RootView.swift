@@ -33,7 +33,7 @@ struct StatusBanner: View {
     var body: some View {
         if let m = message {
             HStack(spacing: 10) {
-                if deck.link == .connecting || deck.link == .approving { ProgressView().tint(.white) } else { Image(systemName: m.icon) }
+                if deck.link == .connecting || deck.link == .approving || deck.finding { ProgressView().tint(.white) } else { Image(systemName: m.icon) }
                 Text(m.text).font(.subheadline.weight(.medium)).lineLimit(2)
                 Spacer(minLength: 0)
                 if let label = m.button, let run = m.run {
@@ -54,7 +54,9 @@ struct StatusBanner: View {
         case .online, .idle: return nil
         case .connecting: return Message(icon: "wifi", text: "Connexion à \(deck.current?.name ?? "ton PC")…")
         case .approving: return Message(icon: "checkmark.shield", text: "Clique sur « Autoriser » sur ton PC.")
-        case .offline: return Message(icon: "wifi.exclamationmark", text: "PC injoignable. Il est allumé, sur le même Wi-Fi ?", button: "Réessayer", run: { deck.reconnect() })
+        case .offline:
+            if deck.finding { return Message(icon: "magnifyingglass", text: "Je cherche ton PC sur le Wi-Fi…") }
+            return Message(icon: "wifi.exclamationmark", text: "PC injoignable. Il est allumé, sur le même Wi-Fi ?", button: "Chercher", run: { deck.reconnect(); deck.find() })
         case .denied: return Message(icon: "xmark.shield", text: "Ce PC n'autorise plus ce téléphone.", button: "Associer", run: { pairing = true })
         }
     }

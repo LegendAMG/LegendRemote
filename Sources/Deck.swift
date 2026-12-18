@@ -6,6 +6,8 @@ struct PC: Codable, Identifiable, Hashable {
     var name: String
     var host: String
     var port: Int
+    var pcid: String? = nil      // identité du PC, pour le retrouver si son adresse change
+    var hostname: String? = nil  // nom Windows du PC (NOM.local)
 }
 
 struct PCStats {
@@ -58,6 +60,16 @@ final class Deck: ObservableObject {
     @Published private(set) var discord: DiscordState?
     @Published private(set) var lightsSync: Bool?
     @Published var seeking = false
+    @Published private(set) var finding = false
+
+    // Spotify (via le PC)
+    @Published private(set) var sp = SpState()
+    @Published private(set) var spSearch: SpSearch?
+    @Published private(set) var spLists: SpLists?
+    @Published private(set) var spTracks: [String: SpTracks] = [:]
+    @Published private(set) var spQueue: SpQueue?
+    @Published private(set) var spMessage: String?
+    @Published private(set) var spBusy = false
 
     var current: PC? { pcs.first { $0.id == currentID } }
     var trackKey: String { artist + "|" + title }
@@ -72,7 +84,10 @@ final class Deck: ObservableObject {
     private var lyricsWanted = false
     private var askedLyrics = ""
     private var lastSent: [String: Date] = [:]
-    private var mx = 0.0, my = 0.0, lastMove = Date.distantPast, scrollRest = 0.0
+    private var mx = 0.0, my = 0.0, lastMove = Date.distantPast, scrollRest = 0.0, hscrollRest = 0.0
+    private var failures = 0
+    private var finder: Task<Void, Never>?
+    var padSpeed: Double { let v = UserDefaults.standard.double(forKey: "padSpeed"); return v > 0 ? v : 1 }
 
     init() {
         let d = UserDefaults.standard
@@ -132,6 +147,7 @@ final class Deck: ObservableObject {
     private func reset() {
         hasMusic = false; title = ""; artist = ""; album = ""; cover = nil; accent = nil; apps = []; players = []; sources = []
         discord = nil; lightsSync = nil; stats = PCStats(); lyrics = []; lyricsKey = ""; askedLyrics = ""
+        sp = SpState(); spSearch = nil; spLists = nil; spTracks = [:]; spQueue = nil; spMessage = nil
     }
 
     // MARK: - Connexion
@@ -196,6 +212,8 @@ final class Deck: ObservableObject {
         if link == .denied { return }
         link = .offline
         guard active else { return }
+        failures += 1
+        if failures >= 2 { find() }
         retry = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard !Task.isCancelled else { return }
@@ -223,13 +241,13 @@ final class Deck: ObservableObject {
         if let token = o["token"] as? String, let pc = current {
             Keychain.set(token, for: pc.id.uuidString)
             pendingPair = nil
-            link = .online
+            online()
             haptic(.medium)
             return
         }
         if let list = o["apps"] as? [[String: Any]] {
             apps = list.enumerated().map { AppItem(id: $0.offset, name: $0.element["n"] as? String ?? "", icon: Self.image($0.element["i"] as? String)) }
-            link = .online; pendingPair = nil
+            online()
             return
         }
         if let p = o["players"] as? [String] { players = p; return }
@@ -240,8 +258,9 @@ final class Deck: ObservableObject {
             lyrics = lines.enumerated().map { Lyric(id: $0.offset, time: num($0.element["t"]), text: $0.element["s"] as? String ?? "") }
             return
         }
+        if let r = o["sp"], let d = try? JSONSerialization.data(withJSONObject: r), let reply = try? JSONDecoder().decode(SpReply.self, from: d) { spHandle(reply); return }
         guard o["vol"] != nil else { return }
-        link = .online; pendingPair = nil
+        if link != .online { online() }
 
         volume = num(o["vol"]); muted = o["mute"] as? Bool ?? false; micMuted = o["mic"] as? Bool ?? false
         hasMusic = o["has"] as? Bool ?? false
@@ -270,6 +289,11 @@ final class Deck: ObservableObject {
             discord = DiscordState(mute: d["mute"] as? Bool ?? false, deaf: d["deaf"] as? Bool ?? false, stream: d["stream"] as? Bool ?? false)
         } else { discord = nil }
         if let a = o["amb"] as? [String: Any] { lightsSync = a["sync"] as? Bool ?? false } else { lightsSync = nil }
+        if let p = o["sp"] as? [String: Any] {
+            var n = SpState(on: p["on"] as? Bool ?? false, hasId: p["id"] as? Bool ?? false, uri: p["u"] as? String, liked: p["like"] as? Bool ?? false)
+            if let until = likeUntil, Date() < until, n.uri == sp.uri { n.liked = sp.liked } // le PC n'a pas encore relu
+            sp = n
+        } else { sp = SpState() }
         askLyrics()
     }
 
@@ -331,11 +355,94 @@ final class Deck: ObservableObject {
 
     func power(_ what: String) { cmd("pw", ["v": what]); haptic(.heavy) }
 
+    // MARK: - Retrouver le PC
+
+    private func online() {
+        link = .online; pendingPair = nil; failures = 0
+        finder?.cancel(); finder = nil; finding = false
+        guard let pc = current else { return }
+        Task { [weak self] in
+            guard let me = await Finder.identity(host: pc.host, port: pc.port) else { return }
+            await MainActor.run {
+                guard let self, let i = self.pcs.firstIndex(where: { $0.id == pc.id }) else { return }
+                if self.pcs[i].pcid == me.id && self.pcs[i].hostname == me.name { return }
+                self.pcs[i].pcid = me.id; self.pcs[i].hostname = me.name
+                if self.pcs[i].name == "Mon PC", let n = me.name, !n.isEmpty { self.pcs[i].name = n }
+                self.save()
+            }
+        }
+    }
+
+    /// L'adresse du PC a peut-être changé (box redémarrée...) : on le cherche sur le Wi-Fi.
+    func find() {
+        guard finder == nil, let pc = current, let id = pc.pcid else { return }
+        finding = true
+        finder = Task { [weak self] in
+            let host = await Finder.find(id: id, hostname: pc.hostname, port: pc.port)
+            await MainActor.run {
+                guard let self else { return }
+                self.finder = nil; self.finding = false
+                guard let host, !Task.isCancelled, let i = self.pcs.firstIndex(where: { $0.id == pc.id }) else { return }
+                if self.pcs[i].host != host { self.pcs[i].host = host; self.save() }
+                self.failures = 0
+                self.connect()
+            }
+        }
+    }
+
+    // MARK: - Spotify
+
+    private var likeUntil: Date?
+
+    private func spHandle(_ r: SpReply) {
+        spBusy = false
+        if let s = r.search { spSearch = s; if let e = s.error { spMessage = e } }
+        if let l = r.lists { spLists = l; if let e = l.error { spMessage = e } }
+        if let t = r.tracks, let id = t.id { spTracks[id] = t; if let e = t.error { spMessage = e } }
+        if let q = r.queue { spQueue = q; if let e = q.error { spMessage = e } }
+        if let e = r.error { spMessage = e } else if let i = r.info { spMessage = i }
+        else if r.done == "add" { spMessage = "Ajouté à la file d'attente"; haptic(.medium); spAsk("queue") }
+        else if r.done == "play" { haptic(.medium) }
+    }
+
+    func spAsk(_ a: String, _ extra: [String: Any] = [:]) {
+        var o = extra; o["t"] = "sp"; o["a"] = a
+        if a != "like" && a != "add" && a != "play" { spBusy = true }
+        send(o)
+    }
+    func spClearMessage() { spMessage = nil }
+    func spLogin() { spAsk("login") }
+    func spFind(_ q: String) { let t = q.trimmingCharacters(in: .whitespaces); guard !t.isEmpty else { return }; spAsk("search", ["q": t]) }
+    func spLoadLists() { spAsk("lists") }
+    func spLoad(_ id: String, kind: String) { spAsk("tracks", ["id": id, "kind": kind]) }
+    func spLoadQueue() { spAsk("queue") }
+    func spPlay(_ track: SpTrack?, in context: String? = nil) {
+        var o: [String: Any] = [:]
+        if let context { o["ctx"] = context }
+        if let track { o["u"] = track.u }
+        spAsk("play", o)
+    }
+    func spPlay(context: String) { spAsk("play", ["ctx": context]) }
+    /// Une liste sans adresse Spotify à elle (titres likés) : on envoie jusqu'à 50 titres autour de celui choisi.
+    func spPlayAll(_ list: [SpTrack], from t: SpTrack) {
+        let i = list.firstIndex(of: t) ?? 0
+        let start = max(0, min(i - 10, list.count - 50))
+        let window = list[start..<min(list.count, start + 50)].map(\.u)
+        spAsk("play", ["us": Array(window), "u": t.u])
+    }
+    func spAdd(_ t: SpTrack) { spAsk("add", ["u": t.u]) }
+    func spToggleLike() {
+        guard let u = sp.uri else { return }
+        sp.liked.toggle(); likeUntil = Date().addingTimeInterval(4)
+        spAsk("like", ["u": u, "on": sp.liked])
+        haptic(.medium)
+    }
+
     // MARK: - Souris et clavier
 
     func move(_ dx: Double, _ dy: Double) {
         let speed = (dx * dx + dy * dy).squareRoot()
-        let gain = 1.5 + min(speed, 40) * 0.07 // accélère quand le doigt va vite
+        let gain = (1.5 + min(speed, 40) * 0.07) * padSpeed // accélère quand le doigt va vite
         mx += dx * gain; my += dy * gain
         let now = Date()
         guard now.timeIntervalSince(lastMove) > 1.0 / 90 else { return }
@@ -353,6 +460,15 @@ final class Deck: ObservableObject {
         guard abs(i) >= 20 else { return }
         scrollRest -= Double(i)
         cmd("s", ["y": i])
+    }
+
+    /// Défilement horizontal, à deux doigts (sens naturel, comme sur l'iPhone).
+    func hscroll(_ dx: Double) {
+        hscrollRest -= dx * 5
+        let i = Int(hscrollRest)
+        guard abs(i) >= 20 else { return }
+        hscrollRest -= Double(i)
+        cmd("h", ["x": i])
     }
 
     func click(right: Bool = false) { cmd("c", ["b": right ? 1 : 0]); haptic(.rigid) }

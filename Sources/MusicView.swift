@@ -4,11 +4,15 @@ struct MusicView: View {
     @EnvironmentObject var deck: Deck
     @State private var scrub: Double?
     @State private var showLyrics = false
+    @State private var spTab: SpTab?
 
     var body: some View {
         ZStack {
             backdrop
             if deck.hasMusic { player } else { nothing }
+        }
+        .sheet(item: $spTab) { t in
+            SpotifyView(tab: t).environmentObject(deck).presentationDetents([.large])
         }
         .sheet(isPresented: $showLyrics) {
             LyricsView()
@@ -46,6 +50,7 @@ struct MusicView: View {
                 }
             }
             Button { deck.togglePlay() } label: { Label("Lecture / pause", systemImage: "playpause.fill") }.buttonStyle(.bordered).padding(.top, 6)
+            spotifyBar.padding(.top, 10)
         }
         .padding()
     }
@@ -57,6 +62,7 @@ struct MusicView: View {
                 info
                 progress
                 controls
+                spotifyBar
                 if deck.musicVolume >= 0 { volume }
                 if deck.sources.count > 1 { sourcePicker }
             }
@@ -89,6 +95,15 @@ struct MusicView: View {
                 if !deck.album.isEmpty && deck.album != deck.title { Text(deck.album).font(.subheadline).foregroundStyle(.tertiary).lineLimit(1) }
             }
             Spacer()
+            if deck.sp.on && deck.sp.uri != nil {
+                Button { deck.spToggleLike() } label: {
+                    Image(systemName: deck.sp.liked ? "heart.fill" : "heart").font(.title3)
+                        .foregroundStyle(deck.sp.liked ? Color.green : Color.white)
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(width: 46, height: 46).background(Circle().fill(Color.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+            }
             Button { showLyrics = true } label: {
                 Image(systemName: "quote.bubble.fill").font(.title3).frame(width: 46, height: 46).background(Circle().fill(Color.white.opacity(0.12)))
             }
@@ -144,6 +159,25 @@ struct MusicView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(.white)
+    }
+
+    /// Rechercher, playlists, file d'attente (Spotify, via le PC).
+    private var spotifyBar: some View {
+        HStack(spacing: 10) {
+            ForEach(SpTab.allCases) { t in
+                Button { spTab = t; haptic() } label: {
+                    VStack(spacing: 5) {
+                        Image(systemName: t == .search ? "magnifyingglass" : t == .library ? "square.stack.fill" : "list.bullet")
+                            .font(.system(size: 17, weight: .semibold))
+                        Text(t.title).font(.caption2).lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 54)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.white.opacity(0.1)))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white)
+            }
+        }
     }
 
     private var volume: some View {
