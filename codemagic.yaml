@@ -1,0 +1,29 @@
+workflows:
+  ipa:
+    name: Fabriquer l'appli
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+    scripts:
+      - name: Projet Xcode
+        script: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Compiler (sans signature, AltStore signe à l'installation)
+        script: |
+          xcodebuild -version
+          xcodebuild -project LegendRemote.xcodeproj -target LegendRemote -configuration Release -sdk iphoneos \
+            SYMROOT="$CM_BUILD_DIR/build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" -quiet build
+      - name: Fichier .ipa
+        script: |
+          mkdir -p Payload
+          cp -R build/Release-iphoneos/LegendRemote.app Payload/
+          zip -qry LegendRemote.ipa Payload
+          ls -l LegendRemote.ipa
+    artifacts:
+      - LegendRemote.ipa
