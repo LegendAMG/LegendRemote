@@ -1,0 +1,12 @@
+name: Essai
+on:
+  workflow_dispatch:
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+  b:
+    runs-on: macos-15
+    steps:
+      - run: xcodebuild -version
